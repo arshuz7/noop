@@ -1015,7 +1015,8 @@ struct AddDeviceWizard: View {
     /// The Advanced key field parsed into 16 raw bytes, or nil when it is not exactly 32 hex characters.
     /// Used to gate the Advanced Scan button and to seed the install-key store on adoption.
     private var ouraKeyBytes: Data? {
-        let hex = ouraKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var hex = ouraKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if hex.hasPrefix("0x") { hex.removeFirst(2) }
         guard hex.count == OuraKeyStore.keyLength * 2 else { return nil }
         var bytes = [UInt8]()
         bytes.reserveCapacity(OuraKeyStore.keyLength)
@@ -1137,11 +1138,33 @@ struct AddDeviceWizard: View {
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .accessibilityLabel("Device name")
 
+            if pickedHuami != nil && type == .amazfit {
+                Text("Auth key (optional, for history sync)").strandOverline()
+                TextField("0123456789abcdef0123456789abcdef", text: $ouraKeyDraft)
+                    .textFieldStyle(.plain)
+                    .font(StrandFont.body.monospaced())
+                    .foregroundStyle(StrandPalette.textPrimary)
+                    .autocorrectionDisabled(true)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .padding(12)
+                    .background(StrandPalette.surfaceInset,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .accessibilityLabel("Huami auth key, 32 hexadecimal characters")
+                if !ouraKeyDraft.isEmpty && ouraKeyBytes == nil {
+                    Text("That is not a 32-character hex key.")
+                        .font(StrandFont.footnote)
+                        .foregroundStyle(StrandPalette.statusCritical)
+                }
+            }
+
             Button("Add") { askMakeActive = true }
                 .buttonStyle(.borderedProminent)
                 .tint(StrandPalette.accent)
                 .frame(maxWidth: .infinity)
-                .disabled(nameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(nameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                          || (!ouraKeyDraft.isEmpty && ouraKeyBytes == nil))
                 .padding(.top, 4)
         }
     }
@@ -1299,6 +1322,7 @@ struct AddDeviceWizard: View {
                 capabilities: [.hr],
                 status: .paired,
                 addedAt: now, lastSeenAt: now)
+            if let key = ouraKeyBytes { OuraKeyStore.save(key, deviceId: device.id) }
         } else if let pickedMachine {
             // FTMS gym machine: a live machine + (when reported) HR session, recorded via the existing
             // live-workout path. sourceKind `.ftms` routes the SourceCoordinator to the FTMSSource.

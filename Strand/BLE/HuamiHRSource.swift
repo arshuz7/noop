@@ -3,6 +3,7 @@ import Combine
 import CoreBluetooth
 import WhoopProtocol
 import WhoopStore
+import HelioProtocol
 
 /// EXPERIMENTAL, ISOLATED live-BLE source for the Huami family — Amazfit / Zepp (incl. the Helio
 /// ring/band) and Xiaomi Mi Band.
@@ -56,6 +57,13 @@ public final class HuamiHRSource: NSObject, ObservableObject {
     /// Standard Battery Service.
     private static let batteryService = CBUUID(string: "180F")
     private static let batteryLevel = CBUUID(string: "2A19")
+    /// Zepp OS history sync (Helio): chunked transport + activity control/data, on the Huami service. Only
+    /// used when the user stored their Huami auth key for this device. Facts: HelioProtocol / plan.md.
+    private static let chunkedWrite = CBUUID(string: "00000016-0000-3512-2118-0009AF100700")
+    private static let chunkedRead = CBUUID(string: "00000017-0000-3512-2118-0009AF100700")
+    private static let activityControl = CBUUID(string: "00000004-0000-3512-2118-0009AF100700")
+    private static let activityData = CBUUID(string: "00000005-0000-3512-2118-0009AF100700")
+    private static let syncCharacteristics = [chunkedWrite, chunkedRead, activityControl, activityData]
 
     // MARK: - Dependencies (injected — no BLEManager reference)
 
@@ -66,6 +74,19 @@ public final class HuamiHRSource: NSObject, ObservableObject {
     private let onBattery: (Int) -> Void
     /// When false (the wizard's discovery-only scanner) this source never writes `LiveState`.
     private let feedsLive: Bool
+    /// The user's 16-byte Huami auth key for this device, or nil (then only live HR runs, as before).
+    private let authKey: () -> Data?
+
+    // MARK: - Helio history sync state (reset on every stop/disconnect)
+
+    private var syncChars: [CBUUID: CBCharacteristic] = [:]
+    private var helioAuth: Auth?
+    private var encoder = ChunkEncoder()
+    private var decoder = ChunkDecoder()
+    private var encryptedEndpoints: [UInt16: Bool] = [:]
+    private var fetch: HistoryFetch?
+    private var pendingTypes: [HistoryType] = []
+    private var fetchRounds = 0
 
     private var loggedFirstHR = false
     /// True once we've enabled notifications on EITHER HR characteristic, so the disconnect handler can
@@ -93,8 +114,10 @@ public final class HuamiHRSource: NSObject, ObservableObject {
                 persist: @escaping (Streams) -> Void = { _ in },
                 log: @escaping (String) -> Void = { _ in },
                 onBattery: @escaping (Int) -> Void = { _ in },
-                feedsLive: Bool = true) {
+                feedsLive: Bool = true,
+                authKey: @escaping () -> Data? = { nil }) {
         self.live = live
+        self.authKey = authKey
         self.deviceId = deviceId
         self.persist = persist
         self.log = log
@@ -164,6 +187,7 @@ public final class HuamiHRSource: NSObject, ObservableObject {
         loggedFirstHR = false
         enabledAnyHR = false
         batteryPct = nil
+        resetSync()
         flush()
         if feedsLive { live.connected = false }
     }
@@ -293,6 +317,7 @@ extension HuamiHRSource: @preconcurrency CBCentralManagerDelegate {
         loggedFirstHR = false
         enabledAnyHR = false
         batteryPct = nil
+        resetSync()
         flush()
         if feedsLive { live.connected = false }
         if self.peripheral?.identifier == peripheral.identifier { self.peripheral = nil }
@@ -310,6 +335,7 @@ extension HuamiHRSource: @preconcurrency CBPeripheralDelegate {
         guard let services = peripheral.services else { return }
         let hasStd = services.contains { $0.uuid == Self.stdHeartRateService }
         let hasHuami = services.contains { $0.uuid == Self.huamiService }
+        let sync = hasHuami && authKey() != nil ? Self.syncCharacteristics : []
         // Prefer the standard SIG HR service; fall back to the Huami custom one.
         if hasStd {
             log("Huami: standard 0x180D heart-rate service FOUND — using it (preferred)")
@@ -319,7 +345,7 @@ extension HuamiHRSource: @preconcurrency CBPeripheralDelegate {
         } else if hasHuami {
             log("Huami: no standard 0x180D — trying the documented Huami custom HR characteristic")
             for svc in services where svc.uuid == Self.huamiService {
-                peripheral.discoverCharacteristics([Self.huamiHeartRateMeasurement], for: svc)
+                peripheral.discoverCharacteristics([Self.huamiHeartRateMeasurement] + sync, for: svc)
             }
         } else {
             // Neither HR service exposed → this band needs the Huami auth pairing we don't implement.
@@ -327,6 +353,11 @@ extension HuamiHRSource: @preconcurrency CBPeripheralDelegate {
         }
         for svc in services where svc.uuid == Self.batteryService {
             peripheral.discoverCharacteristics([Self.batteryLevel], for: svc)
+        }
+        if hasStd, !sync.isEmpty {
+            for svc in services where svc.uuid == Self.huamiService {
+                peripheral.discoverCharacteristics(sync, for: svc)
+            }
         }
     }
 
@@ -354,8 +385,16 @@ extension HuamiHRSource: @preconcurrency CBPeripheralDelegate {
                 log("Huami: enabling notifications on \(ch.uuid == Self.stdHeartRateMeasurement ? "standard" : "Huami") HR characteristic")
             }
         }
+        var foundSync = false
+        for ch in chars where Self.syncCharacteristics.contains(ch.uuid) {
+            syncChars[ch.uuid] = ch
+            foundSync = true
+            if ch.uuid != Self.chunkedWrite, ch.properties.contains(.notify) || ch.properties.contains(.indicate) {
+                peripheral.setNotifyValue(true, for: ch)
+            }
+        }
         // The HR service was found but its characteristic isn't notifiable (auth-gated) → be honest.
-        if !subscribed,
+        if !subscribed, !foundSync,
            service.uuid == Self.stdHeartRateService || service.uuid == Self.huamiService {
             announceNeedsPairing()
         }
@@ -364,6 +403,14 @@ extension HuamiHRSource: @preconcurrency CBPeripheralDelegate {
     public func peripheral(_ peripheral: CBPeripheral,
                            didUpdateNotificationStateFor characteristic: CBCharacteristic,
                            error: Error?) {
+        if characteristic.uuid == Self.chunkedRead {
+            if let error {
+                log("Helio: WARNING chunked READ notifications FAILED - \(error.localizedDescription)")
+            } else {
+                startHelioSync()
+            }
+            return
+        }
         guard characteristic.uuid == Self.stdHeartRateMeasurement ||
               characteristic.uuid == Self.huamiHeartRateMeasurement else { return }
         if let error = error {
@@ -387,6 +434,17 @@ extension HuamiHRSource: @preconcurrency CBPeripheralDelegate {
             return
         }
         let bytes = [UInt8](value)
+        switch characteristic.uuid {
+        case Self.chunkedRead:
+            handleChunked(bytes); return
+        case Self.activityControl where encryptedEndpoints[HistoryFetch.endpoint] == nil:
+            handleFetchControl(bytes); return
+        case Self.activityData:
+            do { try fetch?.handleData(bytes) } catch { failSync("\(error)") }
+            return
+        default:
+            break
+        }
         let hr: Int?
         if characteristic.uuid == Self.stdHeartRateMeasurement {
             hr = StandardHeartRate.parse(bytes)?.hr     // standard 0x2A37 layout
@@ -406,5 +464,151 @@ extension HuamiHRSource: @preconcurrency CBPeripheralDelegate {
                   "exporting from the Zepp app and importing the file instead."
         needsPairing = msg
         log("Huami: \(msg)")
+    }
+}
+
+// MARK: - Helio history sync (auth -> services list -> history fetch per type)
+
+extension HuamiHRSource {
+    private func startHelioSync() {
+        guard helioAuth == nil, let key = authKey() else { return }
+        do {
+            let auth = try Auth(authKey: [UInt8](key))
+            helioAuth = auth
+            log("Helio: auth key found - authenticating")
+            try sendChunked(auth.hello, endpoint: Auth.endpoint, encrypted: false)
+        } catch {
+            failSync("auth setup failed - \(error)")
+        }
+    }
+
+    private func sendChunked(_ data: [UInt8], endpoint: UInt16, encrypted: Bool) throws {
+        guard let p = peripheral, let ch = syncChars[Self.chunkedWrite] else { return }
+        // MTU - 3, so no chunk ever turns into a long write.
+        let maxChunk = p.maximumWriteValueLength(for: .withoutResponse)
+        for chunk in try encoder.encode(data, type: endpoint, encrypted: encrypted, maxChunk: maxChunk) {
+            write(chunk, to: ch)
+        }
+    }
+
+    private func write(_ bytes: [UInt8], to ch: CBCharacteristic) {
+        peripheral?.writeValue(Data(bytes), for: ch, type: ch.properties.contains(.write) ? .withResponse : .withoutResponse)
+    }
+
+    private func handleChunked(_ bytes: [UInt8]) {
+        do {
+            guard let msg = try decoder.feed(bytes) else { return }
+            if let ack = msg.ack, let ch = syncChars[Self.chunkedRead] { write(ack, to: ch) }
+            switch msg.type {
+            case Auth.endpoint:
+                try handleAuth(msg.payload)
+            case Services.endpoint:
+                encryptedEndpoints = try Services.parse(msg.payload)
+                log("Helio: \(encryptedEndpoints.count) services listed - starting history sync")
+                pendingTypes = HistoryType.allCases
+                fetchRounds = 0
+                startNextFetch()
+            case HistoryFetch.endpoint:
+                handleFetchControl(msg.payload)
+            default:
+                break
+            }
+        } catch {
+            failSync("\(error)")
+        }
+    }
+
+    private func handleAuth(_ payload: [UInt8]) throws {
+        guard let auth = helioAuth, payload.count >= 2 else { return }
+        if payload[1] == 0x04 {
+            let (reply, session) = try auth.respond(to: payload)
+            try sendChunked(reply, endpoint: Auth.endpoint, encrypted: false)
+            encoder.sessionKey = session.key
+            encoder.sequence = session.sequence
+            decoder.sessionKey = session.key
+        } else if payload[1] == 0x05 {
+            try Auth.checkResult(payload)
+            log("Helio: authenticated")
+            try sendChunked(Services.request, endpoint: Services.endpoint, encrypted: false)
+        }
+    }
+
+    private func startNextFetch() {
+        guard let type = pendingTypes.first else {
+            fetch = nil
+            log("Helio: history sync complete")
+            return
+        }
+        let f = HistoryFetch(type: type)
+        fetch = f
+        sendFetchCommand(f.request(since: lastSync(type)))
+    }
+
+    /// Through the chunked endpoint when the services list has it, else raw to activity control.
+    private func sendFetchCommand(_ bytes: [UInt8]) {
+        do {
+            if let encrypted = encryptedEndpoints[HistoryFetch.endpoint] {
+                try sendChunked(bytes, endpoint: HistoryFetch.endpoint, encrypted: encrypted)
+            } else if let ch = syncChars[Self.activityControl] {
+                write(bytes, to: ch)
+            }
+        } catch {
+            failSync("\(error)")
+        }
+    }
+
+    private func handleFetchControl(_ m: [UInt8]) {
+        guard var f = fetch else { return }
+        do {
+            let event = try f.handleControl(m)
+            fetch = f
+            switch event {
+            case .send(let bytes):
+                sendFetchCommand(bytes)
+            case .finished(let start, let data):
+                persist(HelioMapping.streams(type: f.type, data: data, start: start))
+                let next = HelioMapping.nextSince(type: f.type, data: data, start: start)
+                if let next { setLastSync(next, f.type) }
+                log("Helio: \(f.type) fetched \(data.count) bytes from \(start)")
+                fetchRounds += 1
+                // Repeat a type while it is still behind now, capped so a stuck device can't loop forever.
+                if next.map({ $0 >= Date().addingTimeInterval(-60) }) ?? true || fetchRounds >= 10 {
+                    pendingTypes.removeFirst()
+                    fetchRounds = 0
+                }
+                startNextFetch()
+            }
+        } catch {
+            failSync("\(f.type) fetch failed - \(error)")
+        }
+    }
+
+    private func failSync(_ why: String) {
+        log("Helio: WARNING history sync stopped - \(why)")
+        fetch = nil
+        pendingTypes = []
+    }
+
+    private func resetSync() {
+        syncChars = [:]
+        helioAuth = nil
+        encoder = ChunkEncoder()
+        decoder = ChunkDecoder()
+        encryptedEndpoints = [:]
+        fetch = nil
+        pendingTypes = []
+        fetchRounds = 0
+    }
+
+    private func lastSyncKey(_ type: HistoryType) -> String { "helio.lastSync.\(deviceId).\(type.rawValue)" }
+
+    /// Default: 100 days back, the plan's first-sync window.
+    private func lastSync(_ type: HistoryType) -> Date {
+        let t = UserDefaults.standard.double(forKey: lastSyncKey(type))
+        return t > 0 ? Date(timeIntervalSince1970: t) : Date().addingTimeInterval(-100 * 86_400)
+    }
+
+    private func setLastSync(_ date: Date, _ type: HistoryType) {
+        UserDefaults.standard.set(date.timeIntervalSince1970, forKey: lastSyncKey(type))
     }
 }

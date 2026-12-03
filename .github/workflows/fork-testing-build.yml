@@ -9,6 +9,8 @@ name: Testing build (fork)
 
 on:
   workflow_dispatch:
+  push:
+    branches: [helio] # personal fork: build the Helio IPA on every push
 
 permissions:
   contents: write

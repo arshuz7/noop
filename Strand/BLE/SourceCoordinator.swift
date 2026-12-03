@@ -341,7 +341,10 @@ final class SourceCoordinator: ObservableObject {
                 Task { if let store = await storeHandle() { _ = try? await store.insert(streams, deviceId: id) } }
             },
             log: straplog,
-            onBattery: { [live] pct in live.setBattery(Double(pct)) })
+            onBattery: { [live] pct in live.setBattery(Double(pct)) },
+            // Helio history sync runs only when the user stored a Huami auth key for this device (same
+            // per-device Keychain store as the Oura key).
+            authKey: { OuraKeyStore.read(deviceId: id) })
     }
 
     /// One duplicate-candidate's shape for the `dup-gen(#1284)` line: the window, its duration, and the two
